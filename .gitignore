@@ -1,0 +1,20 @@
+# GHC build artifacts
+*.hi
+*.o
+*.dyn_hi
+*.dyn_o
+
+# Compiled binary
+microgpt
+
+# Cabal build directory
+dist/
+dist-newstyle/
+.cabal-sandbox/
+cabal.sandbox.config
+
+# Stack
+.stack-work/
+
+# Downloaded dataset
+input.txt
