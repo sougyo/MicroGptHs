@@ -3,131 +3,33 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 module Main where
 
-import Control.Monad          (forM, forM_, foldM, replicateM, unless, zipWithM)
-import Data.Array.IO          (IOArray, newListArray, readArray, writeArray, getElems)
-import Data.IORef
-import Data.IntSet             (IntSet)
-import qualified Data.IntSet   as IntSet
-import Data.List               (sort, nub, elemIndex)
-import Data.Map.Strict         (Map)
-import qualified Data.Map.Strict as Map
-import Data.Maybe              (fromJust)
-import System.Directory        (doesFileExist)
-import System.IO               (hFlush, stdout)
-import System.IO.Unsafe        (unsafePerformIO)
-import System.Process          (callCommand)
+import Control.Monad               (forM, forM_, foldM, replicateM, unless, zipWithM)
+import Control.Monad.State.Strict  (State, get, modify, evalState)
+import Data.Array.IO               (IOArray, newListArray, readArray, writeArray, getElems)
+import Data.IORef                  (IORef, newIORef, readIORef, writeIORef)
+import Data.IntSet                 (IntSet)
+import qualified Data.IntSet       as IntSet
+import Data.List                   (foldl', scanl', sort, nub, elemIndex)
+import Data.IntMap.Strict          (IntMap)
+import qualified Data.IntMap.Strict as IntMap
+import Data.Map.Strict             (Map)
+import qualified Data.Map.Strict   as Map
+import Data.Maybe                  (fromJust)
+import System.Directory            (doesFileExist)
+import System.IO                   (hFlush, stdout)
+import System.IO.Unsafe            (unsafePerformIO)
+import System.Process              (callCommand)
 import System.Random
-import Text.Printf             (printf)
+import Text.Printf                 (printf)
 
 --------------------------------------------------------------------------------
--- Global mutable state: unique node IDs and PRNG (mirrors Python global random)
+-- IO: global PRNG (only randomness crosses the pure/IO boundary)
 --------------------------------------------------------------------------------
-
-{-# NOINLINE gIdRef #-}
-gIdRef :: IORef Int
-gIdRef = unsafePerformIO (newIORef 0)
 
 {-# NOINLINE gGenRef #-}
 gGenRef :: IORef StdGen
 gGenRef = unsafePerformIO (newIORef (mkStdGen 42))
 
-freshId :: IO Int
-freshId = atomicModifyIORef' gIdRef (\n -> (n + 1, n))
-
---------------------------------------------------------------------------------
--- Autograd: scalar Value node with reverse-mode differentiation
---------------------------------------------------------------------------------
-
-data Value = Value
-  { vId   :: {-# UNPACK #-} !Int
-  , vDRef :: !(IORef Double)   -- scalar (mutable so the optimizer can update params)
-  , vGRef :: !(IORef Double)   -- gradient accumulator
-  , vCh   :: [Value]           -- children in computation graph
-  , vLG   :: [Double]          -- local gradients dself/dchild_i, computed at node creation
-  }
-
-rd :: Value -> IO Double
-rd = readIORef . vDRef
-
--- Leaf node: parameter or constant (no children)
-leaf :: Double -> IO Value
-leaf d = Value <$> freshId <*> newIORef d <*> newIORef 0 <*> pure [] <*> pure []
-
--- Interior operation node
-opV :: Double -> [Value] -> [Double] -> IO Value
-opV d cs lgs = Value <$> freshId <*> newIORef d <*> newIORef 0 <*> pure cs <*> pure lgs
-
--- Primitive operations (forward + local-grad bookkeeping)
-(.+.) :: Value -> Value -> IO Value
-a .+. b = do da <- rd a; db <- rd b; opV (da + db) [a, b] [1, 1]
-
-(.*.) :: Value -> Value -> IO Value
-a .*. b = do da <- rd a; db <- rd b; opV (da * db) [a, b] [db, da]
-
-powV :: Value -> Double -> IO Value
-powV a e = do da <- rd a; opV (da ** e) [a] [e * da ** (e - 1)]
-
-logV :: Value -> IO Value
-logV a = do da <- rd a; opV (log da) [a] [1 / da]
-
-expV :: Value -> IO Value
-expV a = do da <- rd a; let ea = exp da in opV ea [a] [ea]
-
-reluV :: Value -> IO Value
-reluV a = do da <- rd a; opV (max 0 da) [a] [if da > 0 then 1 else 0]
-
--- Derived operations
-(.+) :: Value -> Double -> IO Value
-v .+ s = leaf s >>= (v .+.)
-
-(.*) :: Value -> Double -> IO Value
-v .* s = leaf s >>= (v .*.)
-
-negV :: Value -> IO Value
-negV a = a .* (-1)
-
-(.-.) :: Value -> Value -> IO Value
-a .-. b = negV b >>= (a .+.)
-
-(./.) :: Value -> Value -> IO Value
-a ./. b = powV b (-1) >>= (a .*.)
-
-sumVs :: [Value] -> IO Value
-sumVs []     = leaf 0
-sumVs (v:vs) = foldM (.+.) v vs
-
-dotV :: [Value] -> [Value] -> IO Value
-dotV xs ys = zipWithM (.*.) xs ys >>= sumVs
-
--- Reverse-mode pass: accumulate gradients from root to leaves
-backward :: Value -> IO ()
-backward root = do
-  topo <- buildTopo root
-  writeIORef (vGRef root) 1
-  forM_ topo $ \v -> do
-    g <- readIORef (vGRef v)
-    forM_ (zip (vCh v) (vLG v)) $ \(child, lg) ->
-      modifyIORef' (vGRef child) (+ lg * g)
-
--- Post-order DFS; prepending gives [root, ..., leaves] = reversed(Python topo)
-buildTopo :: Value -> IO [Value]
-buildTopo root = do
-  visitedRef <- newIORef IntSet.empty
-  topoRef    <- newIORef []
-  let go v = do
-        vis <- readIORef visitedRef
-        unless (IntSet.member (vId v) vis) $ do
-          modifyIORef' visitedRef (IntSet.insert (vId v))
-          forM_ (vCh v) go
-          modifyIORef' topoRef (v :)
-  go root
-  readIORef topoRef
-
---------------------------------------------------------------------------------
--- Random utilities
---------------------------------------------------------------------------------
-
--- N(0, std) via Box-Muller transform
 gauss :: Double -> IO Double
 gauss std = do
   gen <- readIORef gGenRef
@@ -144,14 +46,12 @@ randDouble rng = do
   writeIORef gGenRef gen'
   return v
 
--- Categorical sample proportional to weights (mirrors random.choices)
 weightedSample :: [Double] -> IO Int
 weightedSample ws = do
   u <- randDouble (0, sum ws)
   let idx = length (takeWhile (< u) (scanl1 (+) ws))
   return (min idx (length ws - 1))
 
--- Fisher-Yates shuffle (mirrors random.shuffle)
 shuffleList :: forall a. [a] -> IO [a]
 shuffleList xs = do
   arr <- newListArray (0, n - 1) xs :: IO (IOArray Int a)
@@ -159,15 +59,102 @@ shuffleList xs = do
     gen <- readIORef gGenRef
     let (j, gen') = randomR (0, i) gen
     writeIORef gGenRef gen'
-    vi <- readArray arr i
-    vj <- readArray arr j
-    writeArray arr i vj
-    writeArray arr j vi
+    vi <- readArray arr i; vj <- readArray arr j
+    writeArray arr i vj;   writeArray arr j vi
   getElems arr
   where n = length xs
 
 --------------------------------------------------------------------------------
--- Hyperparameters (matching the Python defaults)
+-- Pure autograd: explicit computation graph + topological backward pass
+--
+-- Each Node stores its children and local gradients (∂self/∂child_i).
+-- `backward` does one toposort pass — shared nodes (e.g. scale in rmsnorm,
+-- totalInv in softmax) accumulate all upstream gradients before propagating,
+-- giving the same O(N) complexity as the original IORef-based version.
+--
+-- Param nodes use their ParamId as nodeId. Interior nodes get fresh IDs
+-- from `FwdM = State Int`, starting at numParams so there is no collision.
+--------------------------------------------------------------------------------
+
+type ParamId = Int
+type GradMap = IntMap Double   -- nodeId → grad; param nodeIds ∈ [0, numParams)
+
+data Node = Node
+  { nodeId       :: {-# UNPACK #-} !Int
+  , nodeVal      :: {-# UNPACK #-} !Double
+  , nodeChildren :: [(Node, Double)]   -- (child, ∂self/∂child)
+  }
+
+-- Param leaf: nodeId = paramId so gradients land at the right key in GradMap
+paramN :: IntMap Double -> ParamId -> Node
+paramN ps pid = Node pid (ps IntMap.! pid) []
+
+-- Interior node with a fresh ID from the FwdM counter
+type FwdM = State Int
+
+mkNode :: Double -> [(Node, Double)] -> FwdM Node
+mkNode val ch = do { i <- get; modify (+1); return (Node i val ch) }
+
+-- Primitive operations (forward value + local gradients stored in node)
+addN, mulN :: Node -> Node -> FwdM Node
+addN a b = mkNode (nodeVal a + nodeVal b) [(a, 1), (b, 1)]
+mulN a b = mkNode (nodeVal a * nodeVal b) [(a, nodeVal b), (b, nodeVal a)]
+
+powN :: Node -> Double -> FwdM Node
+powN a e = mkNode (nodeVal a ** e) [(a, e * nodeVal a ** (e-1))]
+
+logN, expN, reluN :: Node -> FwdM Node
+logN  a = mkNode (log (nodeVal a)) [(a, 1 / nodeVal a)]
+expN  a = let ea = exp (nodeVal a) in mkNode ea [(a, ea)]
+reluN a = let va = nodeVal a in mkNode (max 0 va) [(a, if va > 0 then 1 else 0)]
+
+-- Derived operations (fused into one node each for fewer allocations)
+negN   :: Node -> FwdM Node
+negN   a   = mkNode (-(nodeVal a)) [(a, -1)]
+subN   :: Node -> Node -> FwdM Node
+subN   a b = mkNode (nodeVal a - nodeVal b) [(a, 1), (b, -1)]
+divN   :: Node -> Node -> FwdM Node
+divN   a b = let va = nodeVal a; vb = nodeVal b
+             in  mkNode (va / vb) [(a, 1/vb), (b, -(va/(vb*vb)))]
+addScN :: Node -> Double -> FwdM Node
+addScN a s = mkNode (nodeVal a + s) [(a, 1)]
+mulScN :: Node -> Double -> FwdM Node
+mulScN a s = mkNode (nodeVal a * s) [(a, s)]
+
+sumNs :: [Node] -> FwdM Node
+sumNs []     = mkNode 0 []
+sumNs [x]    = return x
+sumNs (x:xs) = foldM addN x xs
+
+dotN :: [Node] -> [Node] -> FwdM Node
+dotN xs ys = zipWithM mulN xs ys >>= sumNs
+
+-- Toposort (pure, no IO): DFS with IntSet for visited; prepend after children
+-- gives [root, …, leaves] — the correct order for one-pass gradient propagation.
+buildTopo :: Node -> [Node]
+buildTopo root = snd $ go root (IntSet.empty, [])
+  where
+    go node st@(vis, topo)
+      | IntSet.member (nodeId node) vis = st
+      | otherwise =
+          let st1        = (IntSet.insert (nodeId node) vis, topo)
+              st2        = foldl' (flip go) st1 (map fst (nodeChildren node))
+              (vis2, t2) = st2
+          in  (vis2, node : t2)
+
+-- Reverse-mode pass: pure, O(N) over the graph
+backward :: Node -> GradMap
+backward root =
+  foldl' propagate (IntMap.singleton (nodeId root) 1.0) (buildTopo root)
+  where
+    propagate grads node =
+      let g = IntMap.findWithDefault 0 (nodeId node) grads
+      in  foldl' (\gm (child, lg) ->
+            IntMap.insertWith (+) (nodeId child) (lg * g) gm)
+          grads (nodeChildren node)
+
+--------------------------------------------------------------------------------
+-- Hyperparameters
 --------------------------------------------------------------------------------
 
 nLayer, nEmbd, blockSize, nHead, headDim :: Int
@@ -175,147 +162,180 @@ nLayer    = 1
 nEmbd     = 16
 blockSize = 16
 nHead     = 4
-headDim   = nEmbd `div` nHead   -- 4
+headDim   = nEmbd `div` nHead
 
 --------------------------------------------------------------------------------
--- Named weight matrices (state dict)
+-- State dict: maps weight names to [[ParamId]] — pure, no runtime values
 --------------------------------------------------------------------------------
 
-type Matrix    = [[Value]]
+type Matrix    = [[ParamId]]
 type StateDict = Map String Matrix
+type Params    = IntMap Double
 
-initMatrix :: Int -> Int -> IO Matrix
-initMatrix nout nin = replicateM nout (replicateM nin (gauss 0.08 >>= leaf))
+buildStateDict :: Int -> (StateDict, Int)
+buildStateDict vocabSz = (Map.fromList entries, totalParams)
+  where
+    specs =
+      [ ("wte",     vocabSz,   nEmbd)
+      , ("wpe",     blockSize, nEmbd)
+      , ("lm_head", vocabSz,   nEmbd)
+      ] ++ concatMap layerSpecs [0 .. nLayer - 1]
 
-initStateDict :: Int -> IO StateDict
-initStateDict vocabSz = do
-  wte    <- initMatrix vocabSz nEmbd
-  wpe    <- initMatrix blockSize nEmbd
-  lmHead <- initMatrix vocabSz nEmbd
-  layerEntries <- fmap concat $ forM [0 .. nLayer - 1] $ \i -> do
-    let lk k = "layer" ++ show i ++ "." ++ k
-    attnWQ <- initMatrix nEmbd nEmbd
-    attnWK <- initMatrix nEmbd nEmbd
-    attnWV <- initMatrix nEmbd nEmbd
-    attnWO <- initMatrix nEmbd nEmbd
-    mlpFc1 <- initMatrix (4 * nEmbd) nEmbd
-    mlpFc2 <- initMatrix nEmbd (4 * nEmbd)
-    return [ (lk "attn_wq", attnWQ), (lk "attn_wk", attnWK)
-           , (lk "attn_wv", attnWV), (lk "attn_wo", attnWO)
-           , (lk "mlp_fc1", mlpFc1), (lk "mlp_fc2", mlpFc2) ]
-  return $ Map.fromList $
-    [("wte", wte), ("wpe", wpe), ("lm_head", lmHead)] ++ layerEntries
+    layerSpecs i =
+      let lk k = "layer" ++ show i ++ "." ++ k
+      in  [ (lk "attn_wq", nEmbd,     nEmbd)
+          , (lk "attn_wk", nEmbd,     nEmbd)
+          , (lk "attn_wv", nEmbd,     nEmbd)
+          , (lk "attn_wo", nEmbd,     nEmbd)
+          , (lk "mlp_fc1", 4 * nEmbd, nEmbd)
+          , (lk "mlp_fc2", nEmbd,     4 * nEmbd) ]
 
-allParams :: StateDict -> [Value]
-allParams sd = [p | mat <- Map.elems sd, row <- mat, p <- row]
+    sizes       = map (\(_, r, c) -> r * c) specs
+    offsets     = scanl' (+) 0 sizes
+    totalParams = last offsets
+
+    entries = map (\((name, nout, nin), off) ->
+        (name, [[off + r * nin + c | c <- [0 .. nin-1]] | r <- [0 .. nout-1]]))
+      (zip specs offsets)
+
+initParams :: Int -> IO Params
+initParams n = fmap (IntMap.fromList . zip [0..]) (replicateM n (gauss 0.08))
 
 --------------------------------------------------------------------------------
--- Neural network layers
+-- Neural network layers — all pure (in FwdM = State Int)
+--
+-- Shared intermediate nodes (scale, totalInv) are bound once via <-
+-- and reused, so they appear as a single child in multiple parent nodes.
+-- buildTopo visits each exactly once, giving O(N) backward.
 --------------------------------------------------------------------------------
 
-type LayerCache = IORef [[Value]]   -- KV cache: list of past vectors per layer
+type KVCache = [[[Node]]]
 
--- Numerically-stable softmax over a list of Value nodes
-softmaxV :: [Value] -> IO [Value]
-softmaxV logits = do
-  ds <- mapM rd logits
-  let maxD = maximum ds
-  exps <- forM logits $ \v -> do
-    mv <- leaf maxD
-    v .-. mv >>= expV
-  total <- sumVs exps
-  mapM (./. total) exps
+emptyKV :: KVCache
+emptyKV = replicate nLayer []
 
--- Pure softmax on Doubles (used during inference to avoid unnecessary graph nodes)
+linearP :: Params -> Matrix -> [Node] -> FwdM [Node]
+linearP ps w x = mapM (\row -> dotN x (map (paramN ps) row)) w
+
+rmsnormN :: [Node] -> FwdM [Node]
+rmsnormN x = do
+  squares <- mapM (\xi -> mulN xi xi) x
+  sqSum   <- sumNs squares
+  ms      <- mulScN sqSum (1 / fromIntegral (length x))
+  msEps   <- addScN ms 1e-5
+  scale   <- powN msEps (-0.5)          -- one shared node
+  mapM (`mulN` scale) x                 -- reused across all outputs
+
+softmaxN :: [Node] -> FwdM [Node]
+softmaxN logits = do
+  let maxD = maximum (map nodeVal logits)
+  exps     <- mapM (\v -> addScN v (-maxD) >>= expN) logits
+  total    <- sumNs exps
+  totalInv <- powN total (-1)           -- one shared node
+  mapM (`mulN` totalInv) exps           -- reused across all outputs
+
 softmaxPlain :: Double -> [Double] -> [Double]
-softmaxPlain temperature xs =
-  let scaled = map (/ temperature) xs
+softmaxPlain temp xs =
+  let scaled = map (/ temp) xs
       m      = maximum scaled
       es     = map (\x -> exp (x - m)) scaled
       tot    = sum es
   in  map (/ tot) es
 
--- RMS normalization  (no learnable scale; matches the Python rmsnorm)
-rmsnorm :: [Value] -> IO [Value]
-rmsnorm x = do
-  squares <- mapM (\xi -> xi .*. xi) x
-  sqSum   <- sumVs squares
-  nLeaf   <- leaf (fromIntegral (length x))
-  ms      <- sqSum ./. nLeaf
-  msEps   <- ms .+ 1e-5
-  scale   <- powV msEps (-0.5)
-  mapM (.*. scale) x
+gptStep :: StateDict -> Params -> KVCache -> KVCache -> Int -> Int
+        -> FwdM ([Node], KVCache, KVCache)
+gptStep sd ps ks vs tokenId posId = do
+  let tokEmb = map (paramN ps) ((sd Map.! "wte") !! tokenId)
+      posEmb = map (paramN ps) ((sd Map.! "wpe") !! posId)
+  x0 <- zipWithM addN tokEmb posEmb
+  x1 <- rmsnormN x0
+  (xf, ks', vs') <- foldM (tfBlock sd ps) (x1, ks, vs) [0 .. nLayer - 1]
+  logits <- linearP ps (sd Map.! "lm_head") xf
+  return (logits, ks', vs')
 
--- Linear projection: y_i = sum_j(w[i][j] * x[j])
-linearV :: [Value] -> Matrix -> IO [Value]
-linearV x w = forM w (dotV x)
-
--- Forward one token through the transformer, updating the per-layer KV caches
-gptStep
-  :: StateDict
-  -> [LayerCache]   -- key caches,   one per layer
-  -> [LayerCache]   -- value caches, one per layer
-  -> Int -> Int     -- token_id, pos_id
-  -> IO [Value]     -- logits over vocab
-gptStep sd kCaches vCaches tokenId posId = do
-  let tokEmb = (sd Map.! "wte") !! tokenId
-      posEmb = (sd Map.! "wpe") !! posId
-  x <- zipWithM (.+.) tokEmb posEmb
-  x <- rmsnorm x
-  x <- foldM (transformerBlock sd kCaches vCaches) x [0 .. nLayer - 1]
-  linearV x (sd Map.! "lm_head")
-
--- One transformer layer: multi-head self-attention + MLP, both with residuals
-transformerBlock
-  :: StateDict
-  -> [LayerCache]
-  -> [LayerCache]
-  -> [Value] -> Int
-  -> IO [Value]
-transformerBlock sd kCaches vCaches x li = do
-  let kCache = kCaches !! li
-      vCache = vCaches !! li
-      pre    = "layer" ++ show li ++ "."
+tfBlock :: StateDict -> Params
+        -> ([Node], KVCache, KVCache) -> Int
+        -> FwdM ([Node], KVCache, KVCache)
+tfBlock sd ps (x, ks, vs) li = do
+  let pre = "layer" ++ show li ++ "."
       slc s l = take l . drop s
+      sqHD    = sqrt (fromIntegral headDim) :: Double
 
-  -- Multi-head causal self-attention
+  -- Multi-head self-attention
   let xResid = x
-  xN <- rmsnorm x
-  q  <- linearV xN (sd Map.! (pre ++ "attn_wq"))
-  k  <- linearV xN (sd Map.! (pre ++ "attn_wk"))
-  v  <- linearV xN (sd Map.! (pre ++ "attn_wv"))
-  modifyIORef' kCache (++ [k])
-  modifyIORef' vCache (++ [v])
-  allK <- readIORef kCache   -- [[Value]], one entry per past token
-  allV <- readIORef vCache
+  xN <- rmsnormN x
+  q  <- linearP ps (sd Map.! (pre ++ "attn_wq")) xN
+  k  <- linearP ps (sd Map.! (pre ++ "attn_wk")) xN
+  v  <- linearP ps (sd Map.! (pre ++ "attn_wv")) xN
+  let ks'  = take li ks ++ [(ks !! li) ++ [k]] ++ drop (li+1) ks
+      vs'  = take li vs ++ [(vs !! li) ++ [v]] ++ drop (li+1) vs
+      allK = ks' !! li
+      allV = vs' !! li
 
-  let sqrtHD = sqrt (fromIntegral headDim) :: Double
   headOuts <- forM [0 .. nHead - 1] $ \h -> do
-    let hs = h * headDim
-        qH = slc hs headDim q
-        kH = map (slc hs headDim) allK
-        vH = map (slc hs headDim) allV
-    attnLogits <- forM kH $ \kT -> do
-      d    <- dotV qH kT
-      sqHV <- leaf sqrtHD
-      d ./. sqHV
-    attnWeights <- softmaxV attnLogits
+    let hs  = h * headDim
+        qH  = slc hs headDim q
+        kH  = map (slc hs headDim) allK
+        vH  = map (slc hs headDim) allV
+    aLogits <- forM kH $ \kT -> dotN qH kT >>= (`mulScN` (1/sqHD))
+    aWts    <- softmaxN aLogits
     forM [0 .. headDim - 1] $ \j ->
-      mapM (\(w, vT) -> w .*. (vT !! j)) (zip attnWeights vH) >>= sumVs
+      zipWithM mulN aWts (map (!! j) vH) >>= sumNs
 
-  xAttnOut <- linearV (concat headOuts) (sd Map.! (pre ++ "attn_wo"))
-  x'       <- zipWithM (.+.) xAttnOut xResid
+  xAttnO <- linearP ps (sd Map.! (pre ++ "attn_wo")) (concat headOuts)
+  x'     <- zipWithM addN xAttnO xResid
 
-  -- Feed-forward MLP: fc1 -> ReLU -> fc2
+  -- Feed-forward MLP
   let xResid2 = x'
-  xN2     <- rmsnorm x'
-  xMlp    <- linearV xN2  (sd Map.! (pre ++ "mlp_fc1"))
-  xMlpR   <- mapM reluV xMlp
-  xMlpOut <- linearV xMlpR (sd Map.! (pre ++ "mlp_fc2"))
-  zipWithM (.+.) xMlpOut xResid2
+  xN2   <- rmsnormN x'
+  xMlp  <- linearP ps (sd Map.! (pre ++ "mlp_fc1")) xN2
+  xMlpR <- mapM reluN xMlp
+  xMlpO <- linearP ps (sd Map.! (pre ++ "mlp_fc2")) xMlpR
+  x''   <- zipWithM addN xMlpO xResid2
+  return (x'', ks', vs')
 
 --------------------------------------------------------------------------------
--- Formatting helpers
+-- Loss computation — pure (FwdM)
+--------------------------------------------------------------------------------
+
+computeLoss :: StateDict -> Params -> [Int] -> Int -> FwdM Node
+computeLoss sd ps tokens n = do
+  (losses, _) <- foldM step ([], (emptyKV, emptyKV)) [0 .. n-1]
+  lossSum <- sumNs losses
+  mulScN lossSum (1 / fromIntegral n)
+  where
+    step (acc, (ks, vs)) posId = do
+      let tokenId  = tokens !! posId
+          targetId = tokens !! (posId + 1)
+      (logits, ks', vs') <- gptStep sd ps ks vs tokenId posId
+      probs <- softmaxN logits
+      loss  <- logN (probs !! targetId) >>= negN
+      return (loss : acc, (ks', vs'))
+
+--------------------------------------------------------------------------------
+-- Adam optimizer — pure
+--------------------------------------------------------------------------------
+
+type AdamState = IntMap (Double, Double)   -- paramId → (m, v)
+
+adamUpdate :: Double -> Int -> GradMap -> Params -> AdamState
+           -> (Params, AdamState)
+adamUpdate lrT t grads ps adam =
+  -- intersect with ps to skip interior-node gradients (ids ≥ numParams)
+  IntMap.foldlWithKey' step (ps, adam) (IntMap.intersection grads ps)
+  where
+    step (ps', adam') pid g =
+      let (m, v) = IntMap.findWithDefault (0, 0) pid adam'
+          m'     = 0.85 * m + 0.15 * g
+          v'     = 0.99 * v + 0.01 * g * g
+          mHat   = m' / (1 - 0.85 ^ (t+1))
+          vHat   = v' / (1 - 0.99 ^ (t+1))
+          delta  = lrT * mHat / (sqrt vHat + 1e-8)
+      in  ( IntMap.insert pid (ps' IntMap.! pid - delta) ps'
+          , IntMap.insert pid (m', v') adam' )
+
+--------------------------------------------------------------------------------
+-- Helpers
 --------------------------------------------------------------------------------
 
 padL :: Int -> Int -> String
@@ -325,12 +345,11 @@ showF4 :: Double -> String
 showF4 x = (printf "%.4f" x :: String)
 
 --------------------------------------------------------------------------------
--- Main: load data, train, sample
+-- Main
 --------------------------------------------------------------------------------
 
 main :: IO ()
 main = do
-  -- ---------- Dataset ----------
   exists <- doesFileExist "input.txt"
   unless exists $
     callCommand "curl -fsSL -o input.txt \
@@ -347,84 +366,38 @@ main = do
       tokToChar i = uchars !! i
   putStrLn $ "vocab size: " ++ show vocabSz
 
-  -- ---------- Model ----------
-  sd <- initStateDict vocabSz
-  let params = allParams sd
-  putStrLn $ "num params: " ++ show (length params)
+  let (sd, numParams) = buildStateDict vocabSz
+  ps0 <- initParams numParams
+  putStrLn $ "num params: " ++ show numParams
 
-  -- ---------- Adam buffers ----------
-  mBufs <- replicateM (length params) (newIORef 0.0)
-  vBufs <- replicateM (length params) (newIORef 0.0)
+  -- Training: IO only for printing.
+  -- computeLoss / backward / adamUpdate are all pure.
+  -- Interior node IDs start at numParams to avoid collision with param IDs.
+  let trainStep (ps, adam) i = do
+        let doc    = docs !! (i `mod` length docs)
+            tokens = [bos] ++ map charToTok doc ++ [bos]
+            n      = min blockSize (length tokens - 1)
+            lrT    = 0.01 * (1 - fromIntegral i / 1000)
+            loss   = evalState (computeLoss sd ps tokens n) numParams
+            grads  = backward loss
+            (ps', adam') = adamUpdate lrT i grads ps adam
+        putStr $ "\rstep " ++ padL 4 (i+1) ++ " / 1000 | loss " ++ showF4 (nodeVal loss)
+        hFlush stdout
+        return (ps', adam')
 
-  -- ---------- Training ----------
-  let numSteps = 1000
-      lr       = 0.01  :: Double
-      beta1    = 0.85  :: Double
-      beta2    = 0.99  :: Double
-      epsAdam  = 1e-8  :: Double
-
-  forM_ [0 .. numSteps - 1] $ \step -> do
-    let doc    = docs !! (step `mod` length docs)
-        tokens = [bos] ++ map charToTok doc ++ [bos]
-        n      = min blockSize (length tokens - 1)
-
-    kCaches <- replicateM nLayer (newIORef [])
-    vCaches <- replicateM nLayer (newIORef [])
-
-    -- Forward pass: build computation graph and compute loss
-    losses <- forM [0 .. n - 1] $ \posId -> do
-      let tokenId  = tokens !! posId
-          targetId = tokens !! (posId + 1)
-      logits <- gptStep sd kCaches vCaches tokenId posId
-      probs  <- softmaxV logits
-      logV (probs !! targetId) >>= negV   -- -log(p_target)
-
-    lossSum <- sumVs losses
-    loss    <- lossSum .* (1 / fromIntegral n)
-
-    -- Backward pass
-    backward loss
-
-    -- Adam update with linear LR decay
-    let lrT = lr * (1 - fromIntegral step / fromIntegral numSteps)
-    forM_ (zip3 params mBufs vBufs) $ \(p, mBuf, vBuf) -> do
-      g <- readIORef (vGRef p)
-      m <- readIORef mBuf
-      v <- readIORef vBuf
-      let m'    = beta1 * m + (1 - beta1) * g
-          v'    = beta2 * v + (1 - beta2) * g * g
-          mHat  = m' / (1 - beta1 ^ (step + 1))
-          vHat  = v' / (1 - beta2 ^ (step + 1))
-          delta = lrT * mHat / (sqrt vHat + epsAdam)
-      writeIORef mBuf m'
-      writeIORef vBuf v'
-      modifyIORef' (vDRef p) (subtract delta)
-      writeIORef (vGRef p) 0
-
-    lossD <- rd loss
-    putStr $ "\rstep " ++ padL 4 (step + 1) ++ " / " ++ show numSteps
-          ++ " | loss " ++ showF4 lossD
-    hFlush stdout
-
+  (psFinal, _) <- foldM trainStep (ps0, IntMap.empty) [0 .. 999]
   putStrLn ""
 
-  -- ---------- Inference ----------
-  let temperature = 0.5 :: Double
+  -- Inference: forward pass is pure; IO only for sampling
   putStrLn "--- inference (new, hallucinated names) ---"
-
-  let generate kcs vcs tokenId posId acc
+  let generate ks vs tid posId acc
         | posId >= blockSize = return (reverse acc)
-        | otherwise = do
-            logits  <- gptStep sd kcs vcs tokenId posId
-            logitDs <- mapM rd logits
-            let probs = softmaxPlain temperature logitDs
-            nextTok <- weightedSample probs
-            if nextTok == bos
-              then return (reverse acc)
-              else generate kcs vcs nextTok (posId + 1) (tokToChar nextTok : acc)
-
-  forM_ [1 .. 20] $ \sampleIdx -> do
-    kcs <- replicateM nLayer (newIORef [])
-    vcs <- replicateM nLayer (newIORef [])
-    sample <- generate kcs vcs bos 0 []
-    putStrLn $ "sample " ++ padL 2 sampleIdx ++ ": " ++ sample
+        | otherwise =
+            let (logits, ks', vs') = evalState (gptStep sd psFinal ks vs tid posId) numParams
+                probs = softmaxPlain 0.5 (map nodeVal logits)
+            in  weightedSample probs >>= \next ->
+                  if next == bos then return (reverse acc)
+                  else generate ks' vs' next (posId+1) (tokToChar next : acc)
+  forM_ [1 .. 20] $ \i -> do
+    sample <- generate emptyKV emptyKV bos 0 []
+    putStrLn $ "sample " ++ padL 2 i ++ ": " ++ sample
